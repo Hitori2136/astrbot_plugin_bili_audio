@@ -32,8 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Image, Plain, Record
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import File, Image, Plain, Record
 from astrbot.api.star import Context, Star
 
 try:  # httpx 由 AstrBot 运行环境提供，缺少时插件会提示依赖缺失
@@ -204,6 +204,25 @@ def _clean_title(title: object) -> str:
     return text[:60] or "B站视频"
 
 
+_INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def _audio_filename(title: object, suffix: str = ".m4a") -> str:
+    """用视频标题生成安全的音频文件名（去掉路径分隔符等非法字符）。"""
+    name = _INVALID_FILENAME_RE.sub(" ", _clean_title(title))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name:
+        name = "B站视频"
+    if name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        name = f"_{name}"
+    return f"{name}{suffix}"
+
+
 def _fmt_duration(seconds: float) -> str:
     try:
         total = max(0, int(round(float(seconds))))
@@ -360,6 +379,57 @@ def resolve_ffmpeg() -> str:
     )
 
 
+async def _run_ffmpeg(
+    command: list[str],
+    target: Path,
+    timeout: float,
+    processes: set[asyncio.subprocess.Process] | None,
+) -> None:
+    """执行 ffmpeg；超时或取消时终止子进程，失败时抛 AudioConversionError。"""
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    )
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = creationflags
+
+    # 不用 PIPE 读 stderr：某些沙箱/Windows 环境会拒绝创建匿名管道；
+    # 写日志文件同样能拿到错误详情，且对长输出更稳。
+    log_path = target.parent / "ffmpeg.log"
+    with open(log_path, "wb") as log_file:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+            **popen_kwargs,
+        )
+        if processes is not None:
+            processes.add(process)
+        try:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                await _kill_process(process)
+                raise AudioConversionError("音频转码超时，请换更短的视频。") from exc
+            except asyncio.CancelledError:
+                await _kill_process(process)
+                raise
+            except Exception:
+                await _kill_process(process)
+                raise
+        finally:
+            if processes is not None:
+                processes.discard(process)
+
+    if process.returncode != 0:
+        detail = ""
+        try:
+            detail = _short_error(_read_text_tail(log_path))
+        except OSError:
+            pass
+        raise AudioConversionError(f"音频转码失败：{detail or 'ffmpeg 返回错误'}")
+
+
 async def convert_to_wav(
     source: Path,
     target: Path,
@@ -401,50 +471,46 @@ async def convert_to_wav(
         "pcm_s16le",
         str(target),
     ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    popen_kwargs: dict[str, Any] = {}
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = creationflags
-
-    # 不用 PIPE 读 stderr：某些沙箱/Windows 环境会拒绝创建匿名管道；
-    # 写日志文件同样能拿到错误详情，且对长输出更稳。
-    log_path = target.parent / "ffmpeg.log"
-    with open(log_path, "wb") as log_file:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=subprocess.DEVNULL,
-            stderr=log_file,
-            **popen_kwargs,
-        )
-        if processes is not None:
-            processes.add(process)
-        try:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=timeout)
-            except asyncio.TimeoutError as exc:
-                await _kill_process(process)
-                raise AudioConversionError("音频转码超时，请换更短的视频。") from exc
-            except asyncio.CancelledError:
-                await _kill_process(process)
-                raise
-            except Exception:
-                await _kill_process(process)
-                raise
-        finally:
-            if processes is not None:
-                processes.discard(process)
-
-    detail = ""
-    try:
-        detail = _short_error(_read_text_tail(log_path))
-    except OSError:
-        pass
-
-    if process.returncode != 0:
-        raise AudioConversionError(f"音频转码失败：{detail or 'ffmpeg 返回错误'}")
+    await _run_ffmpeg(command, target, timeout, processes)
 
     if not target.exists() or target.stat().st_size <= 44:
         raise AudioConversionError("音频转码失败：没有生成有效的 WAV 文件。")
+    return target
+
+
+async def encode_audio_file(
+    wav_path: Path,
+    target: Path,
+    ffmpeg: str,
+    timeout: float = 120.0,
+    processes: set[asyncio.subprocess.Process] | None = None,
+) -> Path:
+    """把 WAV 压成体积较小的 m4a（AAC），用作语音发送失败时的音频文件。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-i",
+        str(wav_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "24000",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        str(target),
+    ]
+    await _run_ffmpeg(command, target, timeout, processes)
+
+    if not target.exists() or target.stat().st_size <= 0:
+        raise AudioConversionError("音频转码失败：没有生成有效的音频文件。")
     return target
 
 
@@ -983,6 +1049,10 @@ def _make_image_component(path: Path) -> Image:
     return Image(file=str(path), path=str(path))
 
 
+def _make_file_component(path: Path, name: str) -> File:
+    return File(file=str(path), name=name)
+
+
 # --------------------------------------------------------------------------- #
 # 插件主体
 # --------------------------------------------------------------------------- #
@@ -1225,8 +1295,15 @@ class BiliMediaPlugin(Star):
 
             if not self.settings.enable_slicing:
                 self._track_file(event, wav_path)
+                mode = await self._send_audio(
+                    event, wav_path, wav_path, meta.title, ffmpeg
+                )
+                if mode == "failed":
+                    yield event.plain_result(
+                        "语音与音频文件都发送失败，请稍后重试。"
+                    )
+                    return
                 success = True
-                yield event.chain_result([_make_record_component(wav_path)])
             else:
                 chunks = slice_wav(
                     wav_path,
@@ -1234,13 +1311,25 @@ class BiliMediaPlugin(Star):
                     self.settings.max_audio_chunks,
                     workdir / "chunks",
                 )
+                fallback_used = False
                 for index, chunk in enumerate(chunks.paths):
                     self._track_file(event, chunk)
+                    mode = await self._send_audio(
+                        event, chunk, wav_path, meta.title, ffmpeg
+                    )
+                    if mode == "failed":
+                        yield event.plain_result(
+                            "语音与音频文件都发送失败，请稍后重试。"
+                        )
+                        return
                     success = True
-                    yield event.chain_result([_make_record_component(chunk)])
+                    if mode == "file":
+                        # 语音发不出去时只降级发一整段，不再继续切段。
+                        fallback_used = True
+                        break
                     if index + 1 < len(chunks.paths):
                         await asyncio.sleep(self.settings.audio_send_interval)
-                if chunks.truncated:
+                if chunks.truncated and not fallback_used:
                     yield event.plain_result(
                         f"音频共 {_fmt_duration(chunks.duration)}，超过单次 "
                         f"{len(chunks.paths)} 段限制，仅发送前 {len(chunks.paths)} 段"
@@ -1383,6 +1472,75 @@ class BiliMediaPlugin(Star):
             )
             estimate = f"，预计 {count} 段语音"
         return f"已识别《{title}》{duration}，正在提取音频{estimate}…"
+
+    async def _send_audio(
+        self,
+        event: AstrMessageEvent,
+        voice_path: Path,
+        fallback_wav: Path,
+        title: str,
+        ffmpeg: str,
+    ) -> str:
+        """发送语音条；失败时改发以视频标题命名的音频文件。
+
+        返回 "voice"（语音已发送）、"file"（已改发文件）或 "failed"。
+        """
+        try:
+            await event.send(MessageChain([_make_record_component(voice_path)]))
+            return "voice"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("语音条发送失败，改发音频文件：%s", redact(exc))
+
+        try:
+            file_path, file_name = await self._fallback_audio_file(
+                fallback_wav, title, ffmpeg
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("生成降级音频文件失败", exc_info=True)
+            return "failed"
+
+        self._track_file(event, file_path)
+        try:
+            await event.send(
+                MessageChain(
+                    [
+                        Plain("语音条发送失败，已改为发送音频文件。"),
+                        _make_file_component(file_path, file_name),
+                    ]
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("发送降级音频文件失败", exc_info=True)
+            return "failed"
+        return "file"
+
+    async def _fallback_audio_file(
+        self, wav_path: Path, title: str, ffmpeg: str
+    ) -> tuple[Path, str]:
+        """生成降级音频文件；m4a 转码失败时退回 WAV。"""
+        name = _audio_filename(title)
+        try:
+            path = await encode_audio_file(
+                wav_path,
+                wav_path.with_name(name),
+                ffmpeg,
+                timeout=120.0,
+                processes=self.service.active_processes,
+            )
+            return path, name
+        except (AudioConversionError, OSError) as exc:
+            logger.warning("m4a 转码失败，改发 WAV：%s", redact(str(exc)))
+
+        wav_name = _audio_filename(title, ".wav")
+        target = wav_path.with_name(wav_name)
+        shutil.copyfile(wav_path, target)
+        return target, wav_name
 
     def _track_file(self, event: AstrMessageEvent, path: Path) -> None:
         tracker = getattr(event, "track_temporary_local_file", None)
