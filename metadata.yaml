@@ -1,8 +1,8 @@
 name: astrbot_plugin_bili_audio
 display_name: B站音频提取
-desc: "发送 /提取音频 + BV 号，插件提取音频发送 QQ 语音消息；支持 /账号登录 扫码登录 B 站。"
-short_desc: "发 /提取音频 + BV 号，插件提取音频发送 QQ 语音消息；支持 /账号登录 扫码登录 B 站。"
-version: v0.2.1
+desc: "无需 B 站登录，发送 BV 号即可提取视频音频并发送 QQ 语音，支持多 P 和时间范围。"
+short_desc: "无需 B 站登录，发送 BV 号即可提取视频音频并发送 QQ 语音，支持多 P 和时间范围。"
+version: v0.3.0
 author: Hitori2136
 repo: https://github.com/Hitori2136/astrbot_plugin_bili_audio
 astrbot_version: ">=4.16,<5"

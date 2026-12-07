@@ -2,12 +2,13 @@
 
 指令：
     /提取音频 BV号   提取音频，默认整段发送一条 QQ 语音条
+    /提取音频 BV号 [P编号] [始时间 末时间]   提取指定选集和范围
 
 设计约束（按 AstrBot 4.29.1 / 4.19.5 的公共接口编写）：
 - 只接受 B 站普通视频的 BV 号，插件会拼成
   https://www.bilibili.com/video/BV号；
 - 只走 B 站官方 html5 播放接口（见 bili_api.py），音频统一转成
-  16kHz 单声道 WAV；默认整段发送，可在配置里开启按 60 秒切片；
+  16kHz 单声道 WAV；默认整段发送，可在配置里开启按 60 秒切片，始末时间始终可用；
 - 语音使用 AstrBot 的 Record 组件：OneBot/NapCat 与 QQ 官方机器人各自会转 silk；
 - 不依赖 requests，不修改 AstrBot 核心依赖版本。
 """
@@ -15,7 +16,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import os
 import re
@@ -23,9 +23,6 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +30,7 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import File, Image, Plain, Record
+from astrbot.api.message_components import File, Plain, Record
 from astrbot.api.star import Context, Star
 
 try:  # httpx 由 AstrBot 运行环境提供，缺少时插件会提示依赖缺失
@@ -57,21 +54,8 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 BILI_REFERER = "https://www.bilibili.com/"
-BILI_QR_GENERATE_URL = (
-    "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
-)
-BILI_QR_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
-BILI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
-QR_LOGIN_TIMEOUT = 180.0
-QR_POLL_INTERVAL = 2.0
-QR_STATE_SUCCESS = 0
-QR_STATE_EXPIRED = 86038
-QR_STATE_SCANNED = 86090
-BUVID_FILENAME = "buvid.json"
 DEFAULT_TIMEOUT = 60
 MAX_ERROR_CHARS = 160
-# 扫码登录接口响应的读取上限；正常响应只有几 KB，固定即可。
-LOGIN_RESPONSE_LIMIT = 1024 * 1024
 # 同一次指令里 probe 与下载共用视频信息，避免重复打接口。
 INFO_CACHE_TTL = 300.0
 # 官方接口下的是 muxed mp4，比纯音频流大，给它一个比解析更宽松的下限。
@@ -79,18 +63,14 @@ MIN_DOWNLOAD_SECONDS = 120.0
 # B 站接口错误码分类。
 RISK_CODES = frozenset({-352, -403, -412, 567})
 REGION_CODES = frozenset({-10403, 87008})
-LOGIN_CODES = frozenset({-101, -111})
 UNAVAILABLE_CODES = frozenset({-404, 62002, 62004, 62012})
 
 _BV_RE = re.compile(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])")
 _URL_LIKE_RE = re.compile(r"(?i)(https?://|www\.|b23\.tv|bilibili\.com)")
+_PAGE_ARGUMENT_RE = re.compile(r"(?i)(?<!\S)P\s*([0-9]+)(?!\S)")
+_TIME_ARGUMENT_RE = re.compile(r"(?<!\S)([始末])\s*([^\s始末]*)")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_COOKIE_HEADER_RE = re.compile(r"(?i)(cookie\s*:\s*)[^\r\n]+")
-_COOKIE_PAIR_RE = re.compile(
-    r"(?i)\b(SESSDATA|bili_jct|DedeUserID|sid|access_key|refresh_token)"
-    r"\s*=\s*[^;\s]+"
-)
 _URL_CRED_RE = re.compile(r"(?i)(https?://)[^/\s@]+@")
 
 
@@ -131,12 +111,27 @@ class BiliTarget:
     url: str
 
 
+@dataclass(frozen=True)
+class AudioTimeRange:
+    start: int = 0
+    end: int | None = None
+
+
+@dataclass(frozen=True)
+class MediaRequest:
+    target: BiliTarget
+    page_number: int | None = None
+    time_range: AudioTimeRange | None = None
+
+
 @dataclass
 class MediaMeta:
     title: str
     duration: float
     uploader: str = ""
     webpage_url: str = ""
+    page_title: str = ""
+    page_number: int = 1
     info: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -148,43 +143,12 @@ class AudioChunks:
     truncated: bool
 
 
-@dataclass
-class QrCode:
-    url: str
-    qrcode_key: str
-
-
-@dataclass
-class QrPoll:
-    state: int
-    payload: dict[str, Any]
-    set_cookies: list[str]
-
-
-# 只保留登录需要且适合写进 Cookie 头的字段，避免把 gourl 等参数带进去。
-_COOKIE_NAMES = (
-    "SESSDATA",
-    "bili_jct",
-    "DedeUserID",
-    "DedeUserID__ckMd5",
-    "sid",
-    "buvid3",
-    "buvid4",
-    "buvid_fp",
-    "buvid_fp_plain",
-    "b_nut",
-)
-
-
 # --------------------------------------------------------------------------- #
 # 文本、URL 与脱敏
 # --------------------------------------------------------------------------- #
 def redact(text: object) -> str:
-    """把 Cookie、URL 认证信息替换掉，避免日志泄露。"""
-    out = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}***", str(text))
-    out = _COOKIE_PAIR_RE.sub(lambda m: f"{m.group(1)}=***", out)
-    out = _URL_CRED_RE.sub(lambda m: f"{m.group(1)}***@", out)
-    return out
+    """把 URL 认证信息替换掉，避免日志泄露。"""
+    return _URL_CRED_RE.sub(lambda m: f"{m.group(1)}***@", str(text))
 
 
 def _strip_ansi(text: str) -> str:
@@ -244,18 +208,104 @@ def _extract_bv(text: str) -> str:
     return match.group(0) if match else ""
 
 
+_MEDIA_USAGE = "用法：/提取音频 BV号 [P编号] [始时间 末时间]"
+
+
+def _parse_audio_timestamp(value: str, label: str) -> int:
+    value = value.replace("：", ":")
+    if not re.fullmatch(r"[0-9]{1,8}(?::[0-9]{1,2}){0,2}", value):
+        raise UsageError(
+            f"{label}时间格式不正确，请使用非负整数秒、分:秒或时:分:秒，"
+            f"例如 {label}00:30。"
+        )
+    parts = [int(part) for part in value.split(":")]
+    if any(part >= 60 for part in parts[1:]):
+        raise UsageError(f"{label}时间的秒位（以及时:分:秒中的分位）须小于 60。")
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
+def _parse_time_matches(matches: list[re.Match]) -> AudioTimeRange | None:
+    if not matches:
+        return None
+    values: dict[str, int] = {}
+    for match in matches:
+        label, value = match.groups()
+        if label in values:
+            raise UsageError(f"“{label}”时间只能指定一次。")
+        values[label] = _parse_audio_timestamp(value, label)
+
+    start = values.get("始", 0)
+    end = values.get("末")
+    if end is not None and end <= start:
+        raise UsageError("末时间必须大于始时间；未指定始时间时从 00:00 开始。")
+    return AudioTimeRange(start=start, end=end)
+
+
+def parse_audio_time_range(text: str) -> AudioTimeRange | None:
+    """读取始/末参数；时间范围功能始终可用。"""
+    return _parse_time_matches(list(_TIME_ARGUMENT_RE.finditer(str(text or ""))))
+
+
+def _remove_argument_matches(text: str, matches: list[re.Match]) -> str:
+    spans = sorted((match.start(), match.end()) for match in matches)
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start < cursor:
+            continue
+        pieces.append(text[cursor:start])
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces).strip()
+
+
+def parse_media_request(text: str) -> MediaRequest:
+    """解析 BV、可选 P 编号和可选始末时间。"""
+    raw = str(text or "").strip()
+    raw = re.sub(r"^\s*[!！/／]?\s*提取音频\s*", "", raw, count=1).strip()
+    if not raw or _URL_LIKE_RE.search(raw):
+        raise UsageError(_MEDIA_USAGE)
+
+    bv_matches = list(_BV_RE.finditer(raw))
+    if len(bv_matches) != 1:
+        raise UsageError(_MEDIA_USAGE)
+
+    page_matches = list(_PAGE_ARGUMENT_RE.finditer(raw))
+    if len(page_matches) > 1:
+        raise UsageError("P编号只能指定一次。")
+    page_number: int | None = None
+    if page_matches:
+        try:
+            page_number = int(page_matches[0].group(1))
+        except (TypeError, ValueError):
+            page_number = 0
+        if page_number < 1:
+            raise UsageError("P编号须为正整数。")
+
+    time_matches = list(_TIME_ARGUMENT_RE.finditer(raw))
+    time_range = _parse_time_matches(time_matches)
+    consumed = bv_matches + page_matches + time_matches
+    remainder = _remove_argument_matches(raw, consumed)
+    if remainder:
+        raise UsageError(_MEDIA_USAGE)
+
+    video_id = bv_matches[0].group(0)
+    return MediaRequest(
+        target=BiliTarget(
+            video_id=video_id,
+            url=f"https://www.bilibili.com/video/{video_id}",
+        ),
+        page_number=page_number,
+        time_range=time_range,
+    )
+
+
 async def parse_bili_target(text: str) -> BiliTarget:
     """把 BV 号解析成规范的 B 站视频地址。"""
-    video_id = _extract_bv(text)
-    if not video_id:
-        raise UsageError(
-            "用法：/提取音频 BV号\n"
-            "示例：/提取音频 BV1ikYa6zEkp"
-        )
-    return BiliTarget(
-        video_id=video_id,
-        url=f"https://www.bilibili.com/video/{video_id}",
-    )
+    return parse_media_request(text).target
 
 
 # --------------------------------------------------------------------------- #
@@ -304,7 +354,6 @@ class PluginSettings:
     max_concurrent: int = 1
     timeout_seconds: int = DEFAULT_TIMEOUT
     enable_slicing: bool = False
-    cookie: str = ""
     proxy: str = ""
     cleanup_delay_seconds: float = 600.0
 
@@ -319,10 +368,6 @@ class PluginSettings:
         def get(key: str, default: object = None) -> object:
             value = raw.get(key, default)
             return default if value is None else value
-
-        cookie = str(get("cookie", "") or "").strip()
-        if cookie and "=" not in cookie:
-            cookie = f"SESSDATA={cookie}"
 
         return cls(
             max_audio_mb=_as_int(get("max_audio_mb", 100), 100, 1, 100),
@@ -340,7 +385,6 @@ class PluginSettings:
                 get("timeout_seconds", DEFAULT_TIMEOUT), DEFAULT_TIMEOUT, 10, 600
             ),
             enable_slicing=_as_bool(get("enable_slicing", False), False),
-            cookie=cookie,
             proxy=str(get("proxy", "") or "").strip(),
         )
 
@@ -514,6 +558,51 @@ async def encode_audio_file(
     return target
 
 
+def trim_wav(
+    wav_path: Path,
+    target: Path,
+    time_range: AudioTimeRange,
+) -> tuple[float, float]:
+    """按实际 PCM 帧提取范围，返回实际始末秒数；分块读写以限制内存占用。"""
+    with wave.open(str(wav_path), "rb") as source:
+        frame_rate = source.getframerate()
+        total_frames = source.getnframes()
+        if frame_rate <= 0 or total_frames <= 0:
+            raise AudioConversionError("音频为空，无法提取指定范围。")
+
+        start_frame = time_range.start * frame_rate
+        end_frame = total_frames
+        if time_range.end is not None:
+            end_frame = min(end_frame, time_range.end * frame_rate)
+        if start_frame >= total_frames:
+            raise UsageError(
+                "始时间必须小于音频总时长"
+                f"（{_fmt_duration(total_frames / frame_rate)}）。"
+            )
+        if start_frame < 0 or end_frame <= start_frame:
+            raise UsageError("时间范围无效，始时间须非负，末时间须大于始时间。")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.setpos(start_frame)
+        frame_size = source.getnchannels() * source.getsampwidth()
+        if frame_size <= 0:
+            raise AudioConversionError("音频格式异常，无法提取指定范围。")
+        remaining = end_frame - start_frame
+        with wave.open(str(target), "wb") as output:
+            output.setnchannels(source.getnchannels())
+            output.setsampwidth(source.getsampwidth())
+            output.setframerate(frame_rate)
+            while remaining > 0:
+                frames = source.readframes(min(65536, remaining))
+                count = len(frames) // frame_size
+                if count <= 0:
+                    raise AudioConversionError("音频裁剪失败：音频数据不完整。")
+                output.writeframesraw(frames)
+                remaining -= count
+
+    return start_frame / frame_rate, end_frame / frame_rate
+
+
 def slice_wav(
     wav_path: Path,
     chunk_seconds: int,
@@ -582,10 +671,6 @@ def map_api_error(exc: BaseException) -> UserVisibleError:
         code = exc.numeric_code
         if code is None:
             return DownloadFailedError(f"无法连接 B 站接口：{_short_error(exc)}")
-        if code in LOGIN_CODES:
-            return DownloadFailedError(
-                "该视频需要登录才能访问，请发送 /账号登录 或用插件配置填写 B 站 Cookie。"
-            )
         if code in REGION_CODES:
             return DownloadFailedError(
                 "该视频在当前地区不可用（地区限制），请配置国内出口的代理后重试。"
@@ -601,25 +686,69 @@ def map_api_error(exc: BaseException) -> UserVisibleError:
     return DownloadFailedError(f"下载失败：{_short_error(exc)}")
 
 
-def _view_cid(data: dict[str, Any]) -> int | None:
-    """从 view 接口结果里取第一个分P 的 cid。"""
+def _view_page(
+    data: dict[str, Any], page_number: int | None = None
+) -> tuple[int, dict[str, Any] | None]:
+    """选择 view 数据中的分P；未指定时选择 P1。"""
+    raw_pages = data.get("pages")
+    pages = [item for item in raw_pages or [] if isinstance(item, dict)]
+    requested = page_number or 1
+    if not pages:
+        if requested != 1:
+            raise UsageError(f"该视频没有 P{requested}，无法提取该选集。")
+        return 1, None
+
+    for index, page in enumerate(pages, start=1):
+        try:
+            listed_number = int(page.get("page") or index)
+        except (TypeError, ValueError):
+            listed_number = index
+        if listed_number == requested:
+            return listed_number, page
+
+    if 1 <= requested <= len(pages):
+        return requested, pages[requested - 1]
+    raise UsageError(f"该视频没有 P{requested}，可选范围为 P1-P{len(pages)}。")
+
+
+def _page_cid(data: dict[str, Any], page_number: int | None = None) -> int | None:
+    selected_number, page = _view_page(data, page_number)
+    if page is not None:
+        try:
+            cid = int(page.get("cid") or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        if cid > 0:
+            return cid
+        if selected_number != 1:
+            return None
+
     try:
         cid = int(data.get("cid") or 0)
     except (TypeError, ValueError):
         cid = 0
-    if cid > 0:
-        return cid
+    return cid or None
 
-    pages = data.get("pages")
-    if isinstance(pages, list) and pages:
-        first = pages[0]
-        if isinstance(first, dict):
-            try:
-                page_cid = int(first.get("cid") or 0)
-            except (TypeError, ValueError):
-                return None
-            return page_cid or None
-    return None
+
+def _page_duration(data: dict[str, Any], page: dict[str, Any] | None) -> float:
+    if page is not None:
+        duration = _as_float(page.get("duration"), 0.0, 0.0, 86400.0)
+        if duration > 0:
+            return duration
+    return _as_float(data.get("duration"), 0.0, 0.0, 86400.0)
+
+
+def _page_title(page: dict[str, Any] | None, number: int) -> str:
+    if page is not None:
+        title = _clean_title(page.get("part") or page.get("title"))
+        if title != "B站视频":
+            return title
+    return f"P{number}"
+
+
+def _view_cid(data: dict[str, Any], page_number: int | None = None) -> int | None:
+    """从 view 接口结果里取所选分P 的 cid。"""
+    return _page_cid(data, page_number)
 
 
 def _read_text_tail(path: Path, limit: int = 8192) -> str:
@@ -654,39 +783,19 @@ class BiliService:
         self.settings = settings
         self.ffmpeg = ffmpeg
         self.active_processes: set[asyncio.subprocess.Process] = set()
-        # 设备指纹与视频信息缓存，减少同一进程内对 B 站接口的重复请求。
+        # 匿名设备指纹和视频信息缓存，减少接口风控与重复请求。
         self._buvid: dict[str, str] = {}
         self._buvid_loaded = False
-        self._state_dir: Path | None = None
         self._view_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def set_ffmpeg(self, ffmpeg: str) -> None:
         self.ffmpeg = ffmpeg
-
-    def set_settings(self, settings: PluginSettings) -> None:
-        """配置写回后刷新运行时设置（Cookie 等随即生效）。"""
-        self.settings = settings
 
     async def aclose(self) -> None:
         """插件卸载时终止仍在运行的 ffmpeg 子进程。"""
         for process in list(self.active_processes):
             await _kill_process(process)
         self.active_processes.clear()
-
-    # ---------------------------- 官方接口 ------------------------------ #
-    def set_state_dir(self, path: Path | None) -> None:
-        """设置设备指纹等本地状态的存放目录。"""
-        self._state_dir = path
-
-    @property
-    def direct_enabled(self) -> bool:
-        """官方接口是否可用（缺少 httpx 或 bili_api 时不可用）。"""
-        return DIRECT_API_AVAILABLE
-
-    def _buvid_path(self) -> Path | None:
-        if self._state_dir is None:
-            return None
-        return Path(self._state_dir) / BUVID_FILENAME
 
     def _base_headers(self) -> dict[str, str]:
         return {
@@ -697,10 +806,16 @@ class BiliService:
 
     def _api_headers(self) -> dict[str, str]:
         headers = self._base_headers()
-        cookie = _bili_api.merge_cookie(self.settings.cookie or "", self._buvid)
-        if cookie:
-            headers["Cookie"] = cookie
+        if self._buvid:
+            headers["Cookie"] = "; ".join(
+                f"{name}={value}" for name, value in self._buvid.items()
+            )
         return headers
+
+    @property
+    def direct_enabled(self) -> bool:
+        """官方接口是否可用（缺少 httpx 或 bili_api 时不可用）。"""
+        return DIRECT_API_AVAILABLE
 
     def _client(self) -> Any:
         timeout = float(self.settings.timeout_seconds)
@@ -715,15 +830,9 @@ class BiliService:
         )
 
     async def _ensure_buvid(self, client: Any, *, refresh: bool = False) -> None:
-        """复用本地设备指纹；refresh 时重新申请一个。"""
-        if not refresh:
-            if self._buvid_loaded:
-                return
-            stored = _bili_api.load_buvid(self._buvid_path())
-            if stored:
-                self._buvid = stored
-                self._buvid_loaded = True
-                return
+        """缓存匿名设备指纹；refresh 时重新申请一个。"""
+        if self._buvid_loaded and not refresh:
+            return
         try:
             values = await _bili_api.fetch_buvid(
                 client, headers=self._base_headers()
@@ -735,8 +844,6 @@ class BiliService:
             return
         self._buvid = values
         self._buvid_loaded = True
-        if values:
-            _bili_api.save_buvid(self._buvid_path(), values)
 
     async def _direct_view(self, bvid: str) -> dict[str, Any]:
         now = time.monotonic()
@@ -792,11 +899,16 @@ class BiliService:
                 deadline=deadline,
             )
 
-    async def _direct_audio(self, target: BiliTarget, workdir: Path) -> Path:
+    async def _direct_audio(
+        self,
+        target: BiliTarget,
+        workdir: Path,
+        page_number: int | None = None,
+    ) -> Path:
         data = await self._direct_view(target.video_id)
-        cid = _view_cid(data)
+        cid = _view_cid(data, page_number)
         if not cid:
-            raise DownloadFailedError("B 站接口没有返回视频分P信息。")
+            raise DownloadFailedError("B 站接口没有返回所选视频分P信息。")
         dest = workdir / "source.mp4"
         last: Exception | None = None
         for attempt in range(2):
@@ -822,18 +934,27 @@ class BiliService:
         raise last  # type: ignore[misc]
 
     @staticmethod
-    def _direct_meta(data: dict[str, Any], target: BiliTarget) -> MediaMeta:
+    def _direct_meta(
+        data: dict[str, Any],
+        target: BiliTarget,
+        page_number: int | None = None,
+    ) -> MediaMeta:
+        selected_number, page = _view_page(data, page_number)
         owner = data.get("owner")
         uploader = str(owner.get("name") or "") if isinstance(owner, dict) else ""
         return MediaMeta(
             title=_clean_title(data.get("title")),
-            duration=_as_float(data.get("duration"), 0.0, 0.0, 86400.0),
+            duration=_page_duration(data, page),
             uploader=uploader,
             webpage_url=target.url,
-            info={"source": "bilibili-api"},
+            page_title=_page_title(page, selected_number),
+            page_number=selected_number,
+            info={"source": "bilibili-api", "page_number": selected_number},
         )
 
-    async def probe(self, target: BiliTarget) -> MediaMeta:
+    async def probe(
+        self, target: BiliTarget, page_number: int | None = None
+    ) -> MediaMeta:
         if not self.direct_enabled:
             raise MissingDependencyError(
                 "缺少 httpx 或 bili_api.py，无法访问 B 站官方接口。"
@@ -842,9 +963,14 @@ class BiliService:
             data = await self._direct_view(target.video_id)
         except Exception as exc:
             raise map_api_error(exc) from exc
-        return self._direct_meta(data, target)
+        return self._direct_meta(data, target, page_number)
 
-    async def fetch_audio(self, target: BiliTarget, workdir: Path) -> Path:
+    async def fetch_audio(
+        self,
+        target: BiliTarget,
+        workdir: Path,
+        page_number: int | None = None,
+    ) -> Path:
         if not self.direct_enabled:
             raise MissingDependencyError(
                 "缺少 httpx 或 bili_api.py，无法访问 B 站官方接口。"
@@ -852,184 +978,10 @@ class BiliService:
         attempt = workdir / "api"
         attempt.mkdir(parents=True, exist_ok=True)
         try:
-            return await self._direct_audio(target, attempt)
+            return await self._direct_audio(target, attempt, page_number)
         except Exception as exc:
             shutil.rmtree(attempt, ignore_errors=True)
             raise map_api_error(exc) from exc
-
-
-# --------------------------------------------------------------------------- #
-# B 站扫码登录
-# --------------------------------------------------------------------------- #
-def _login_headers(cookie: str | None = None) -> dict[str, str]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Referer": BILI_REFERER,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    }
-    if cookie:
-        headers["Cookie"] = cookie
-    return headers
-
-
-def _http_json_sync(
-    url: str,
-    headers: dict[str, str],
-    timeout: float,
-    max_bytes: int,
-) -> tuple[dict[str, Any], list[str]]:
-    request = urllib.request.Request(url, headers=headers, method="GET")  # noqa: S310
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            raw = response.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise UserVisibleError(
-                    f"B 站登录接口响应超过 {max_bytes // (1024 * 1024)}MB 上限。"
-                )
-            set_cookies = response.headers.get_all("Set-Cookie") or []
-    except urllib.error.HTTPError as exc:
-        detail = _short_error(
-            exc.read(max_bytes + 1).decode("utf-8", "replace")
-        )
-        raise UserVisibleError(
-            f"B 站登录接口返回 HTTP {exc.code}"
-            + (f"：{detail}" if detail else "")
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UserVisibleError("无法连接 B 站登录服务，请检查网络或代理。") from exc
-
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UserVisibleError("B 站登录接口返回了无法解析的数据。") from exc
-    if not isinstance(payload, dict):
-        raise UserVisibleError("B 站登录接口返回格式异常。")
-    return payload, list(set_cookies)
-
-
-class BiliLoginClient:
-    """B 站 Web 扫码登录接口的轻量客户端。"""
-
-    def __init__(
-        self, timeout: float = 20.0, max_response_bytes: int = 16 * 1024 * 1024
-    ):
-        self.timeout = max(5.0, min(float(timeout), 60.0))
-        self.max_response_bytes = max(1024, int(max_response_bytes))
-
-    async def _get_json(
-        self, url: str, cookie: str | None = None
-    ) -> tuple[dict[str, Any], list[str]]:
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    _http_json_sync,
-                    url,
-                    _login_headers(cookie),
-                    self.timeout,
-                    self.max_response_bytes,
-                ),
-                timeout=self.timeout + 5,
-            )
-        except asyncio.TimeoutError as exc:
-            raise UserVisibleError("B 站登录接口超时，请检查网络或稍后重试。") from exc
-
-    async def generate(self) -> QrCode:
-        payload, _ = await self._get_json(BILI_QR_GENERATE_URL)
-        if payload.get("code") != 0:
-            raise UserVisibleError(
-                "生成 B 站登录二维码失败："
-                f"{payload.get('message') or payload.get('code')}"
-            )
-        data = payload.get("data") or {}
-        url = str(data.get("url") or "").strip()
-        key = str(data.get("qrcode_key") or "").strip()
-        if not url or not key:
-            raise UserVisibleError("生成 B 站登录二维码失败：返回数据不完整。")
-        return QrCode(url=url, qrcode_key=key)
-
-    async def poll(self, qrcode_key: str) -> QrPoll:
-        query = urllib.parse.urlencode(
-            {"qrcode_key": qrcode_key, "source": "main-fe-header"}
-        )
-        payload, set_cookies = await self._get_json(
-            f"{BILI_QR_POLL_URL}?{query}"
-        )
-        if payload.get("code") != 0:
-            raise UserVisibleError(
-                "查询扫码状态失败："
-                f"{payload.get('message') or payload.get('code')}"
-            )
-        data = payload.get("data") or {}
-        try:
-            state = int(data.get("code") if data.get("code") is not None else -1)
-        except (TypeError, ValueError):
-            state = -1
-        return QrPoll(state=state, payload=data, set_cookies=set_cookies)
-
-    async def fetch_nav(self, cookie: str) -> dict[str, Any]:
-        try:
-            payload, _ = await self._get_json(BILI_NAV_URL, cookie=cookie)
-        except Exception:
-            return {}
-        if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
-            data = payload["data"]
-            if data.get("isLogin"):
-                return data
-        return {}
-
-    @staticmethod
-    def extract_cookie(poll: QrPoll) -> str:
-        """优先从 Set-Cookie 提取，失败时回退到 data.url 的查询参数。"""
-        jar: dict[str, str] = {}
-        for header in poll.set_cookies:
-            first = str(header).split(";", 1)[0]
-            name, separator, value = first.partition("=")
-            name = name.strip()
-            if separator and name in _COOKIE_NAMES and value.strip():
-                jar[name] = value.strip()
-
-        if "SESSDATA" not in jar:
-            login_url = str(poll.payload.get("url") or "")
-            query = urllib.parse.urlsplit(login_url).query
-            for item in query.split("&"):
-                name, separator, value = item.partition("=")
-                name = urllib.parse.unquote(name)
-                if separator and name in _COOKIE_NAMES and name not in jar:
-                    # data.url 是 application/x-www-form-urlencoded，
-                    # 值需要解码后再写进 Cookie 头。
-                    jar[name] = urllib.parse.unquote(value.strip())
-
-        if not jar.get("SESSDATA"):
-            raise UserVisibleError(
-                "扫码已确认，但没有拿到 SESSDATA。请重新发送 /账号登录。"
-            )
-        return "; ".join(f"{name}={jar[name]}" for name in _COOKIE_NAMES if name in jar)
-
-
-def make_qr_png(data: str, target: Path) -> Path:
-    try:
-        import qrcode
-    except ImportError as exc:
-        raise MissingDependencyError(
-            "缺少 qrcode 依赖，无法生成登录二维码。请重载插件安装 requirements.txt。"
-        ) from exc
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        qr = qrcode.QRCode(
-            version=None,
-            error_correction=qrcode.constants.ERROR_CORRECT_M,
-            box_size=8,
-            border=2,
-        )
-        qr.add_data(data)
-        qr.make(fit=True)
-        image = qr.make_image(fill_color="black", back_color="white")
-        image.save(str(target))
-    except Exception as exc:
-        raise UserVisibleError(f"生成登录二维码图片失败：{_short_error(exc)}") from exc
-    return target
 
 
 # --------------------------------------------------------------------------- #
@@ -1040,13 +992,6 @@ def _make_record_component(path: Path) -> Record:
     if callable(factory):
         return factory(str(path))
     return Record(file=str(path), path=str(path))
-
-
-def _make_image_component(path: Path) -> Image:
-    factory = getattr(Image, "fromFileSystem", None)
-    if callable(factory):
-        return factory(str(path))
-    return Image(file=str(path), path=str(path))
 
 
 def _make_file_component(path: Path, name: str) -> File:
@@ -1071,8 +1016,7 @@ _SUPPORTED_PLATFORMS = _build_supported_platforms()
 class BiliMediaPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
-        self.config = config or {}
-        self.settings = PluginSettings.from_config(self.config)
+        self.settings = PluginSettings.from_config(config or {})
         self.service = BiliService(self.settings)
         self._semaphore = asyncio.Semaphore(self.settings.max_concurrent)
         self._cooldowns: dict[str, float] = {}
@@ -1080,13 +1024,6 @@ class BiliMediaPlugin(Star):
         self._tmp_dirs: set[Path] = set()
         self._cleanup_tasks: set[asyncio.Task] = set()
         self._cleanup_delay = self.settings.cleanup_delay_seconds
-        self.login_client = BiliLoginClient(
-            self.settings.timeout_seconds, LOGIN_RESPONSE_LIMIT
-        )
-        self._login_lock = asyncio.Lock()
-        self._data_dir_path: Path | None = None
-        # 设备指纹缓存在插件数据目录，重载后仍保持同一身份。
-        self.service.set_state_dir(self._data_dir())
 
     # ---------------------------- 指令入口 ---------------------------- #
     @filter.command("提取音频")
@@ -1095,163 +1032,18 @@ class BiliMediaPlugin(Star):
         async for result in self._handle_media(event, bvid):
             yield result
 
-    # ---------------------------- 扫码登录 ---------------------------- #
-    @filter.command("账号登录")
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.platform_adapter_type(_SUPPORTED_PLATFORMS)
-    async def account_login(self, event: AstrMessageEvent):
-        self._block_llm(event)
-
-        if self._login_lock.locked():
-            yield event.plain_result(
-                "已有扫码登录流程正在进行，请先完成或等待它过期，再重新发送 /账号登录。"
-            )
-            return
-        await self._login_lock.acquire()
-
-        workdir: Path | None = None
-        try:
-            caption = (
-                "请用哔哩哔哩 App 扫描二维码，并在手机上确认登录。\n"
-                "二维码 3 分钟内有效；确认后机器人会把 Cookie 写入插件配置。"
-            )
-
-            qr = await self.login_client.generate()
-            workdir = Path(tempfile.mkdtemp(prefix="astrbot_bili_login_"))
-            self._tmp_dirs.add(workdir)
-            qr_path = workdir / "login_qr.png"
-            await asyncio.to_thread(make_qr_png, qr.url, qr_path)
-            yield event.chain_result(
-                [Plain(caption), _make_image_component(qr_path)]
-            )
-
-            deadline = time.monotonic() + QR_LOGIN_TIMEOUT
-            scanned_notified = False
-            consecutive_errors = 0
-            while time.monotonic() < deadline:
-                try:
-                    poll = await self.login_client.poll(qr.qrcode_key)
-                    consecutive_errors = 0
-                except UserVisibleError as exc:
-                    consecutive_errors += 1
-                    if consecutive_errors >= 3:
-                        yield event.plain_result(str(exc))
-                        return
-                    await asyncio.sleep(QR_POLL_INTERVAL)
-                    continue
-
-                if poll.state == QR_STATE_SUCCESS:
-                    cookie = self.login_client.extract_cookie(poll)
-                    nav = await self.login_client.fetch_nav(cookie)
-                    uid = self._cookie_value(cookie, "DedeUserID") or str(
-                        nav.get("mid") or ""
-                    )
-                    nickname = str(nav.get("uname") or "B站账号")
-                    saved = self._apply_cookie(cookie)
-                    text = f"B 站账号登录成功：{nickname}"
-                    if uid:
-                        text += f"（UID {uid}）"
-                    if saved:
-                        text += (
-                            "\nCookie 已写入插件配置，"
-                            "后续 /提取音频 会自动使用该账号。"
-                        )
-                    else:
-                        text += (
-                            "\nCookie 只在本次运行内有效；写入配置失败，"
-                            "重载插件后需要重新扫码。"
-                        )
-                    yield event.plain_result(text)
-                    return
-
-                if poll.state == QR_STATE_EXPIRED:
-                    yield event.plain_result(
-                        "二维码已过期，请重新发送 /账号登录 获取新的二维码。"
-                    )
-                    return
-
-                if poll.state == QR_STATE_SCANNED and not scanned_notified:
-                    scanned_notified = True
-                    yield event.plain_result(
-                        "已扫码，请在手机 B 站上点击确认登录。"
-                    )
-
-                await asyncio.sleep(QR_POLL_INTERVAL)
-
-            yield event.plain_result(
-                "二维码已过期（3 分钟），请重新发送 /账号登录。"
-            )
-
-        except UserVisibleError as exc:
-            yield event.plain_result(str(exc))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.error("B站扫码登录出现未预期错误", exc_info=True)
-            yield event.plain_result("扫码登录失败，请稍后重试。详情已写入日志。")
-        finally:
-            if workdir is not None:
-                # 不要立即删除：框架可能在 yield 之后才读取图片；延迟清理。
-                self._schedule_cleanup(workdir)
-            self._login_lock.release()
-
-    @filter.command("账号状态", alias={"登录状态"})
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.platform_adapter_type(_SUPPORTED_PLATFORMS)
-    async def account_status(self, event: AstrMessageEvent):
-        self._block_llm(event)
-        cookie = str(self.config.get("cookie") or "").strip()
-        if not cookie:
-            yield event.plain_result(
-                "尚未配置 B 站 Cookie。发送 /账号登录 扫码后会自动写入配置。"
-            )
-            return
-
-        nav = await self.login_client.fetch_nav(cookie)
-        if not nav:
-            yield event.plain_result(
-                "插件配置里已有 B 站 Cookie，但校验未通过：可能已失效，"
-                "请发送 /账号登录 重新扫码。"
-            )
-            return
-
-        name = str(nav.get("uname") or "B站账号")
-        uid = str(nav.get("mid") or "")
-        text = f"当前使用插件配置里的 B 站账号：{name}"
-        if uid:
-            text += f"（UID {uid}）"
-        text += "\n发送 /账号登录 可更换账号，发送 /退出登录 可清除 Cookie。"
-        yield event.plain_result(text)
-
-    @filter.command("退出登录")
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.platform_adapter_type(_SUPPORTED_PLATFORMS)
-    async def account_logout(self, event: AstrMessageEvent):
-        self._block_llm(event)
-        if not str(self.config.get("cookie") or "").strip():
-            yield event.plain_result(
-                "当前没有配置 B 站 Cookie。发送 /账号登录 扫码即可登录。"
-            )
-            return
-        if not self._apply_cookie(""):
-            yield event.plain_result(
-                "已清空本次运行使用的 Cookie，但写入配置失败，请检查日志。"
-            )
-            return
-        yield event.plain_result(
-            "已清除插件配置里的 B 站 Cookie。发送 /账号登录 可重新扫码。"
-        )
-
     # ---------------------------- 主流程 ------------------------------ #
     async def _handle_media(self, event: AstrMessageEvent, bvid: str):
         self._block_llm(event)
 
-        query = str(bvid or "").strip()
-        if not query:
-            query = self._strip_command(event)
+        # AstrBot 的 bvid 参数通常只含第一个空白分隔词；完整参数从消息文本读取。
+        query = self._strip_command(event) or str(bvid or "").strip()
 
         try:
-            target = await parse_bili_target(query)
+            request = parse_media_request(query)
+            target = request.target
+            page_number = request.page_number
+            time_range = request.time_range
         except UserVisibleError as exc:
             yield event.plain_result(str(exc))
             return
@@ -1279,11 +1071,8 @@ class BiliMediaPlugin(Star):
             self._tmp_dirs.add(workdir)
             ffmpeg = await self._ensure_ffmpeg()
 
-            meta = await self.service.probe(target)
-            if self.settings.send_progress:
-                yield event.plain_result(self._progress_text(meta))
-
-            source = await self.service.fetch_audio(target, workdir)
+            meta = await self.service.probe(target, page_number)
+            source = await self.service.fetch_audio(target, workdir, page_number)
             wav_path = workdir / "audio.wav"
             await convert_to_wav(
                 source,
@@ -1292,6 +1081,24 @@ class BiliMediaPlugin(Star):
                 timeout=min(60.0, float(self.settings.timeout_seconds)),
                 processes=self.service.active_processes,
             )
+
+            selected_range = time_range
+            if time_range is not None:
+                selected_path = workdir / "selected.wav"
+                start, end = trim_wav(wav_path, selected_path, time_range)
+                wav_path = selected_path
+                selected_range = AudioTimeRange(
+                    start=int(round(start)), end=int(round(end))
+                )
+
+            if self.settings.send_progress:
+                yield event.plain_result(
+                    self._progress_text(
+                        meta,
+                        selected_range,
+                        page_selected=page_number is not None,
+                    )
+                )
 
             if not self.settings.enable_slicing:
                 self._track_file(event, wav_path)
@@ -1354,59 +1161,6 @@ class BiliMediaPlugin(Star):
                     self._rmtree(workdir)
 
     # ---------------------------- 辅助 -------------------------------- #
-    def _apply_cookie(self, cookie: str) -> bool:
-        """把 Cookie 写回插件配置并刷新运行时设置，返回是否持久化成功。"""
-        value = str(cookie or "").strip()
-        try:
-            self.config["cookie"] = value
-        except Exception:
-            logger.error("更新 B 站 Cookie 配置失败", exc_info=True)
-        self.settings = PluginSettings.from_config(self.config)
-        self.service.set_settings(self.settings)
-
-        saver = getattr(self.config, "save_config", None)
-        if not callable(saver):
-            logger.warning("当前环境不支持写回插件配置，Cookie 仅在本次运行有效。")
-            return False
-        try:
-            saver()
-            return True
-        except Exception:
-            logger.error("保存插件配置失败", exc_info=True)
-            return False
-
-
-    def _data_dir(self, create: bool = False) -> Path:
-        if self._data_dir_path is None:
-            try:
-                try:
-                    from astrbot.api.star import StarTools
-                except ImportError:
-                    from astrbot.core.star.star_tools import StarTools
-
-                path = Path(StarTools.get_data_dir(PLUGIN_NAME))
-            except Exception as exc:
-                logger.debug("无法获取插件数据目录，使用回退路径：%s", redact(exc))
-                path = Path("data/plugin_data") / PLUGIN_NAME
-            self._data_dir_path = path
-        if create:
-            self._data_dir_path.mkdir(parents=True, exist_ok=True)
-        return self._data_dir_path
-
-
-
-
-
-
-    @staticmethod
-    def _cookie_value(cookie: str, name: str) -> str:
-        for item in str(cookie or "").split(";"):
-            key, separator, value = item.strip().partition("=")
-            if separator and key == name:
-                return value.strip()
-        return ""
-
-
     async def _ensure_ffmpeg(self) -> str:
         if self._ffmpeg is None:
             # imageio-ffmpeg 首次解析/解压二进制可能阻塞，不能放在事件循环里。
@@ -1461,17 +1215,27 @@ class BiliMediaPlugin(Star):
         if seconds > 0:
             self._cooldowns[self._cooldown_key(event)] = time.monotonic() + seconds
 
-    def _progress_text(self, meta: MediaMeta) -> str:
-        title = _clean_title(meta.title)
-        duration = f"（{_fmt_duration(meta.duration)}）" if meta.duration > 0 else ""
-        estimate = ""
-        if self.settings.enable_slicing and meta.duration > 0:
-            count = min(
-                math.ceil(meta.duration / self.settings.audio_chunk_seconds),
-                self.settings.max_audio_chunks,
+    def _progress_text(
+        self,
+        meta: MediaMeta,
+        time_range: AudioTimeRange | None = None,
+        *,
+        page_selected: bool = False,
+    ) -> str:
+        lines = [f"标题：{_clean_title(meta.title)}"]
+        if page_selected:
+            page_title = meta.page_title or f"P{meta.page_number}"
+            lines.append(f"选集：{_clean_title(page_title)}")
+        lines.append(f"时长：{_fmt_duration(meta.duration)}")
+        if time_range is not None:
+            start = _fmt_duration(time_range.start)
+            end = (
+                _fmt_duration(time_range.end)
+                if time_range.end is not None
+                else (_fmt_duration(meta.duration) if meta.duration > 0 else "结尾")
             )
-            estimate = f"，预计 {count} 段语音"
-        return f"已识别《{title}》{duration}，正在提取音频{estimate}…"
+            lines.append(f"已选取：{start} 至 {end}")
+        return "\n".join(lines)
 
     async def _send_audio(
         self,

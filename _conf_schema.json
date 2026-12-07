@@ -32,7 +32,7 @@
   "send_progress": {
     "description": "发送标题与进度提示",
     "type": "bool",
-    "hint": "解析成功后先发送标题和“正在提取音频”的提示。",
+    "hint": "解析成功后先发送标题、选集、时长和已选取信息。",
     "default": true
   },
   "cooldown_seconds": {
@@ -52,12 +52,6 @@
     "type": "int",
     "hint": "10-600。接口请求按此值；下载另有至少 120 秒，转码最多 60 秒。",
     "default": 60
-  },
-  "cookie": {
-    "description": "B 站 Cookie",
-    "type": "string",
-    "hint": "扫码登录时不用手动填。",
-    "default": ""
   },
   "proxy": {
     "description": "下载代理",

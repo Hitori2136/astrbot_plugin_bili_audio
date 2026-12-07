@@ -1,3 +1,2 @@
 imageio-ffmpeg
-qrcode[pil]
 httpx

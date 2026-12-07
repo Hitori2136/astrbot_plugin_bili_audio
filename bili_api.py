@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from dataclasses import dataclass
@@ -33,10 +32,7 @@ FATAL_CODES = frozenset({-404, 62002, 62004, 62012})
 # 地区/版权限制。
 REGION_CODES = frozenset({-10403, 87008})
 
-BUVID_MAX_AGE_SECONDS = 30 * 24 * 3600
-STATE_FILE_LIMIT = 8192
 CHUNK_SIZE = 256 * 1024
-BUVID_VALUE_LIMIT = 256
 
 
 class BiliApiError(Exception):
@@ -157,7 +153,7 @@ async def fetch_video(
     *,
     headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """获取视频元数据（标题、时长、封面、第一个分P 的 cid）。"""
+    """获取视频元数据（标题、时长、封面和分P信息）。"""
     return await _get_json(
         client,
         VIEW_URL,
@@ -219,7 +215,7 @@ async def fetch_buvid(
     *,
     headers: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """取设备指纹 Cookie，让多次请求看起来来自同一台设备。"""
+    """取匿名设备指纹 Cookie，不涉及用户账号登录。"""
     data = await _get_json(
         client,
         BUVID_URL,
@@ -317,73 +313,6 @@ async def _download_one(
         _remove_quietly(part)
         raise BiliDownloadError(f"保存文件失败：{exc}") from exc
     return written
-
-
-def load_buvid(path: Path | None) -> dict[str, str]:
-    """读取本地缓存的设备指纹，过期或损坏时返回空。"""
-    if path is None:
-        return {}
-    try:
-        if path.stat().st_size > STATE_FILE_LIMIT:
-            return {}
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-
-    try:
-        saved_at = float(payload.get("saved_at") or 0)
-    except (TypeError, ValueError):
-        saved_at = 0.0
-    if saved_at and time.time() - saved_at > BUVID_MAX_AGE_SECONDS:
-        return {}
-
-    values: dict[str, str] = {}
-    for name in ("buvid3", "buvid4"):
-        value = str(payload.get(name) or "").strip()
-        if (
-            value
-            and len(value) <= BUVID_VALUE_LIMIT
-            and value.isprintable()
-        ):
-            values[name] = value
-    return values
-
-
-def save_buvid(path: Path | None, values: Mapping[str, str]) -> None:
-    """尽力持久化设备指纹；失败不影响主流程。"""
-    if path is None or not values:
-        return
-    payload = {name: value for name, value in values.items() if value}
-    if not payload:
-        return
-    payload["saved_at"] = time.time()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-        )
-        if os.name != "nt":
-            os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    except OSError:
-        pass
-
-
-def merge_cookie(base: str, extra: Mapping[str, str]) -> str:
-    """合并用户 Cookie 与设备指纹；用户显式配置的同名项优先。"""
-    pairs: dict[str, str] = {}
-    for item in str(base or "").split(";"):
-        key, separator, value = item.strip().partition("=")
-        key = key.strip()
-        if separator and key and value:
-            pairs.setdefault(key, value.strip())
-    for key, value in extra.items():
-        if value and key not in pairs:
-            pairs[key] = value
-    return "; ".join(f"{name}={value}" for name, value in pairs.items())
 
 
 def _content_length(response: Any) -> int | None:
