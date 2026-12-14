@@ -24,9 +24,10 @@ import subprocess
 import tempfile
 import time
 import wave
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable, TypeVar
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -60,10 +61,6 @@ MAX_ERROR_CHARS = 160
 INFO_CACHE_TTL = 300.0
 # 官方接口下的是 muxed mp4，比纯音频流大，给它一个比解析更宽松的下限。
 MIN_DOWNLOAD_SECONDS = 120.0
-# B 站接口错误码分类。
-RISK_CODES = frozenset({-352, -403, -412, 567})
-REGION_CODES = frozenset({-10403, 87008})
-UNAVAILABLE_CODES = frozenset({-404, 62002, 62004, 62012})
 
 _BV_RE = re.compile(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])")
 _URL_LIKE_RE = re.compile(r"(?i)(https?://|www\.|b23\.tv|bilibili\.com)")
@@ -71,7 +68,7 @@ _PAGE_ARGUMENT_RE = re.compile(r"(?i)(?<!\S)P\s*([0-9]+)(?!\S)")
 _TIME_ARGUMENT_RE = re.compile(r"(?<!\S)([始末])\s*([^\s始末]*)")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_URL_CRED_RE = re.compile(r"(?i)(https?://)[^/\s@]+@")
+_URL_CRED_RE = re.compile(r"(?i)((?:https?|socks5h?)://)[^/\s@]+@")
 
 
 # --------------------------------------------------------------------------- #
@@ -328,7 +325,7 @@ def _as_bool(value: object, default: bool) -> bool:
 def _as_int(value: object, default: int, low: int, high: int) -> int:
     try:
         number = int(float(value))  # 配置页偶尔会给出 "60.0"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(low, min(number, high))
 
@@ -336,7 +333,7 @@ def _as_int(value: object, default: int, low: int, high: int) -> int:
 def _as_float(value: object, default: float, low: float, high: float) -> float:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if math.isnan(number) or math.isinf(number):
         return default
@@ -466,12 +463,21 @@ async def _run_ffmpeg(
                 processes.discard(process)
 
     if process.returncode != 0:
-        detail = ""
-        try:
-            detail = _short_error(_read_text_tail(log_path))
-        except OSError:
-            pass
-        raise AudioConversionError(f"音频转码失败：{detail or 'ffmpeg 返回错误'}")
+        logger.warning("ffmpeg 转码失败：%s", _short_error(_read_text_tail(log_path)))
+        raise AudioConversionError("音频转码失败，请确认所选视频包含有效音轨。")
+
+
+_Result = TypeVar("_Result")
+
+
+async def _run_wav_io(func: Callable[..., _Result], *args: Any) -> _Result:
+    # 协程被取消时，线程仍会写文件。等待它关闭文件再清理工作目录。
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def convert_to_wav(
@@ -480,6 +486,7 @@ async def convert_to_wav(
     ffmpeg: str,
     timeout: float = 60.0,
     processes: set[asyncio.subprocess.Process] | None = None,
+    time_range: AudioTimeRange | None = None,
 ) -> Path:
     """把任意音频转成 16kHz 单声道 16-bit PCM WAV，方便切片与 silk 编码。"""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -492,10 +499,21 @@ async def convert_to_wav(
                     and wav.getsampwidth() == 2
                     and wav.getframerate() == 16000
                 ):
-                    shutil.copyfile(source, target)
+                    if time_range is None:
+                        await _run_wav_io(shutil.copyfile, source, target)
+                    else:
+                        await _run_wav_io(trim_wav, source, target, time_range)
                     return target
-        except (wave.Error, OSError):
+        except (wave.Error, EOFError, OSError):
             pass
+
+    # 先重采样再按 PCM 帧截取，保持与整段 WAV 裁剪相同的边界。
+    filters = []
+    if time_range is not None:
+        trim = f"atrim=start_sample={time_range.start * 16000}"
+        if time_range.end is not None:
+            trim += f":end_sample={time_range.end * 16000}"
+        filters = ["-af", f"aresample=16000,{trim},asetpts=PTS-STARTPTS"]
 
     command = [
         ffmpeg,
@@ -504,9 +522,12 @@ async def convert_to_wav(
         "error",
         "-nostdin",
         "-y",
+        "-protocol_whitelist",
+        "file",
         "-i",
         str(source),
         "-vn",
+        *filters,
         "-ac",
         "1",
         "-ar",
@@ -517,9 +538,19 @@ async def convert_to_wav(
     ]
     await _run_ffmpeg(command, target, timeout, processes)
 
-    if not target.exists() or target.stat().st_size <= 44:
-        raise AudioConversionError("音频转码失败：没有生成有效的 WAV 文件。")
+    if _wav_duration(target) <= 0:
+        if time_range is not None and time_range.start:
+            raise UsageError("始时间必须小于音频总时长。")
+        raise AudioConversionError("音频为空，无法发送。")
     return target
+
+
+def _wav_duration(path: Path) -> float:
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getnframes() / wav.getframerate()
+    except (OSError, EOFError, wave.Error, ZeroDivisionError) as exc:
+        raise AudioConversionError("音频转码失败：没有生成有效的 WAV 文件。") from exc
 
 
 async def encode_audio_file(
@@ -629,9 +660,10 @@ def slice_wav(
 
         for index in range(limit):
             remaining = total_frames - index * frames_per_chunk
-            frames = source.readframes(min(frames_per_chunk, remaining))
-            if not frames:
-                break
+            count = min(frames_per_chunk, remaining)
+            frames = source.readframes(count)
+            if len(frames) != count * channels * sample_width:
+                raise AudioConversionError("音频切片失败：音频数据不完整。")
             chunk_path = outdir / f"part_{index + 1:03d}.wav"
             with wave.open(str(chunk_path), "wb") as target:
                 target.setnchannels(channels)
@@ -641,8 +673,6 @@ def slice_wav(
             paths.append(chunk_path)
 
         duration = total_frames / frame_rate
-        if not paths:
-            raise AudioConversionError("音频切片失败：没有生成任何语音段。")
         return AudioChunks(
             paths=paths,
             duration=duration,
@@ -661,29 +691,30 @@ def map_api_error(exc: BaseException) -> UserVisibleError:
 
     if _bili_api is not None and isinstance(exc, _bili_api.BiliDownloadError):
         if exc.too_large:
-            return MediaTooLargeError(
-                "视频源文件超过 max_audio_mb 上限，已停止下载；"
-                "可在插件配置里调大该值后重试。"
-            )
-        return DownloadFailedError(f"下载音频失败：{_short_error(exc)}")
+            return MediaTooLargeError("视频源文件超过 max_audio_mb 上限，已停止下载。")
+        if isinstance(exc, _bili_api.BiliDownloadTimeout):
+            return DownloadFailedError("下载超时，请稍后重试。")
+        return DownloadFailedError("视频源文件下载失败，请稍后重试。")
 
     if _bili_api is not None and isinstance(exc, _bili_api.BiliApiError):
         code = exc.numeric_code
-        if code is None:
-            return DownloadFailedError(f"无法连接 B 站接口：{_short_error(exc)}")
-        if code in REGION_CODES:
+        if exc.region_limited:
             return DownloadFailedError(
                 "该视频在当前地区不可用（地区限制），请配置国内出口的代理后重试。"
             )
-        if code in RISK_CODES:
-            return DownloadFailedError(
-                "B 站拒绝了官方接口请求（风控），请稍后重试；长期失败可配置代理。"
-            )
-        if code in UNAVAILABLE_CODES:
+        if exc.transport_error:
+            return DownloadFailedError(f"B 站{exc.stage}时连接失败，请检查服务器网络或代理配置。")
+        if exc.retryable:
+            return DownloadFailedError("B 站拒绝了请求，请稍后重试。")
+        if exc.http_status is not None:
+            return DownloadFailedError(f"B 站{exc.stage}失败（HTTP {exc.http_status}）。")
+        if code is None:
+            return DownloadFailedError(f"B 站{exc.stage}失败，详情请查看插件日志。")
+        if exc.fatal:
             return DownloadFailedError("视频不存在、已删除或当前不可见。")
-        return DownloadFailedError(f"B 站接口返回错误（code={exc.code}），请稍后重试。")
+        return DownloadFailedError(f"B 站接口返回错误（code={code}），请稍后重试。")
 
-    return DownloadFailedError(f"下载失败：{_short_error(exc)}")
+    return DownloadFailedError("下载失败，请检查网络和代理配置。")
 
 
 def _view_page(
@@ -706,8 +737,6 @@ def _view_page(
         if listed_number == requested:
             return listed_number, page
 
-    if 1 <= requested <= len(pages):
-        return requested, pages[requested - 1]
     raise UsageError(f"该视频没有 P{requested}，可选范围为 P1-P{len(pages)}。")
 
 
@@ -785,7 +814,6 @@ class BiliService:
         self.active_processes: set[asyncio.subprocess.Process] = set()
         # 匿名设备指纹和视频信息缓存，减少接口风控与重复请求。
         self._buvid: dict[str, str] = {}
-        self._buvid_loaded = False
         self._view_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def set_ffmpeg(self, ffmpeg: str) -> None:
@@ -817,10 +845,11 @@ class BiliService:
         """官方接口是否可用（缺少 httpx 或 bili_api 时不可用）。"""
         return DIRECT_API_AVAILABLE
 
-    def _client(self) -> Any:
+    def _client(self, *, media: bool = False) -> Any:
         timeout = float(self.settings.timeout_seconds)
         return _bili_api.build_client(
             proxy=self.settings.proxy,
+            media=media,
             timeout=httpx.Timeout(
                 connect=min(10.0, timeout),
                 read=min(30.0, max(10.0, timeout / 2)),
@@ -831,7 +860,7 @@ class BiliService:
 
     async def _ensure_buvid(self, client: Any, *, refresh: bool = False) -> None:
         """缓存匿名设备指纹；refresh 时重新申请一个。"""
-        if self._buvid_loaded and not refresh:
+        if self._buvid and not refresh:
             return
         try:
             values = await _bili_api.fetch_buvid(
@@ -839,65 +868,78 @@ class BiliService:
             )
         except Exception as exc:
             logger.debug("B 站设备指纹获取失败，继续匿名请求：%s", redact(exc))
-            self._buvid = {}
-            self._buvid_loaded = True
             return
-        self._buvid = values
-        self._buvid_loaded = True
+        if values:
+            self._buvid = values
+
+    async def _request_api(
+        self, fetch: Callable[..., Awaitable[_Result]], *args: Any
+    ) -> _Result:
+        """短暂故障只重试一次，连接故障时复用已有的匿名设备信息。"""
+        async def request_once(*, refresh: bool = False) -> _Result:
+            async with self._client() as client:
+                await self._ensure_buvid(client, refresh=refresh)
+                return await fetch(client, *args, headers=self._api_headers())
+
+        try:
+            return await request_once()
+        except _bili_api.BiliApiError as exc:
+            if not exc.retryable:
+                raise
+            refresh = not exc.transport_error and exc.http_status is None
+            logger.info("B站%s，稍后重试一次。", exc)
+        await asyncio.sleep(1.5)
+        return await request_once(refresh=refresh)
 
     async def _direct_view(self, bvid: str) -> dict[str, Any]:
         now = time.monotonic()
         cached = self._view_cache.get(bvid)
         if cached and now < cached[0]:
             return cached[1]
-        async with self._client() as client:
-            await self._ensure_buvid(client)
-            data = await _bili_api.fetch_video(
-                client, bvid, headers=self._api_headers()
-            )
+        data = await self._request_api(_bili_api.fetch_video, bvid)
         self._view_cache[bvid] = (time.monotonic() + INFO_CACHE_TTL, data)
         while len(self._view_cache) > 32:
             self._view_cache.pop(next(iter(self._view_cache)))
         return data
 
-    async def _direct_play_info(self, bvid: str, cid: int) -> Any:
-        last_error: Exception | None = None
-        for attempt in range(2):
-            try:
-                async with self._client() as client:
-                    await self._ensure_buvid(client, refresh=attempt > 0)
-                    return await _bili_api.fetch_play_info(
-                        client, bvid, cid, headers=self._api_headers()
-                    )
-            except Exception as exc:
-                last_error = exc
-                if attempt > 0 or not self._retryable(exc):
-                    raise
-                logger.info(
-                    "B 站播放接口被拒绝（%s），更换设备指纹后重试。",
-                    redact(str(exc)),
+    async def _direct_play_info(self, bvid: str, cid: int) -> _bili_api.PlayInfo:
+        return await self._request_api(_bili_api.fetch_play_info, bvid, cid)
+
+    async def _direct_download(
+        self, play: _bili_api.PlayInfo, workdir: Path, deadline: float
+    ) -> Path:
+        remaining = self.settings.max_audio_bytes
+        # 部分分段大小未知时，也先检查已知部分的总和。
+        if sum(part.size or 0 for part in play.segments) > remaining:
+            raise _bili_api.BiliDownloadError("源文件超过大小上限", too_large=True)
+
+        files: list[Path] = []
+        async with self._client(media=True) as client:
+            for index, part in enumerate(play.segments, 1):
+                dest = workdir / f"source_{index}.mp4"
+                written = await _bili_api.download_media(
+                    client,
+                    part.urls,
+                    dest,
+                    headers=self._base_headers(),
+                    max_bytes=remaining,
+                    deadline=deadline,
+                    expected_size=part.size,
                 )
-                await asyncio.sleep(1.5)
-        raise last_error  # type: ignore[misc]
+                remaining -= written
+                files.append(dest)
 
-    @staticmethod
-    def _retryable(exc: Exception) -> bool:
-        if _bili_api is None:
-            return False
-        return isinstance(exc, _bili_api.BiliApiError) and exc.retryable
+        if len(files) == 1:
+            return files[0]
 
-    async def _direct_download(self, urls: list[str], dest: Path) -> None:
-        timeout = float(self.settings.timeout_seconds)
-        deadline = time.monotonic() + max(timeout, MIN_DOWNLOAD_SECONDS)
-        async with self._client() as client:
-            await _bili_api.download_media(
-                client,
-                urls,
-                dest,
-                headers=self._api_headers(),
-                max_bytes=self.settings.max_audio_bytes,
-                deadline=deadline,
-            )
+        # concat 只引用本地生成的相对文件名，按分段顺序解码独立的 MP4。
+        manifest = workdir / "source.ffconcat"
+        manifest.write_text(
+            "ffconcat version 1.0\n" + "".join(f"file {file.name}\n" for file in files),
+            encoding="ascii",
+            newline="\n",
+        )
+        return manifest
 
     async def _direct_audio(
         self,
@@ -909,29 +951,27 @@ class BiliService:
         cid = _view_cid(data, page_number)
         if not cid:
             raise DownloadFailedError("B 站接口没有返回所选视频分P信息。")
-        dest = workdir / "source.mp4"
-        last: Exception | None = None
-        for attempt in range(2):
-            try:
-                play = await self._direct_play_info(target.video_id, cid)
-                limit = self.settings.max_audio_bytes
-                if play.total_size and play.total_size > limit:
-                    raise _bili_api.BiliDownloadError(
-                        f"源文件 {play.total_size / 1048576:.1f}MB"
-                        f" 超过 {limit / 1048576:.1f}MB 上限",
-                        too_large=True,
-                    )
-                await self._direct_download(list(play.urls), dest)
-                return dest
-            except _bili_api.BiliDownloadError as exc:
-                last = exc
-                if attempt > 0 or exc.too_large:
-                    raise
-                logger.info(
-                    "B 站 CDN 下载失败（%s），重新获取播放地址后重试。",
-                    redact(str(exc)),
-                )
-        raise last  # type: ignore[misc]
+
+        play = await self._direct_play_info(target.video_id, cid)
+        budget = max(self.settings.timeout_seconds, MIN_DOWNLOAD_SECONDS)
+        deadline = time.monotonic() + budget
+        try:
+            return await self._direct_download(play, workdir, deadline)
+        except _bili_api.BiliDownloadError as exc:
+            if exc.too_large or isinstance(exc, _bili_api.BiliDownloadTimeout):
+                raise
+            if time.monotonic() >= deadline:
+                raise DownloadFailedError("下载超时，请稍后重试。") from exc
+            logger.info("B 站 CDN 下载失败（%s），重新获取播放地址后重试。", exc)
+
+        try:
+            play = await asyncio.wait_for(
+                self._direct_play_info(target.video_id, cid),
+                timeout=deadline - time.monotonic(),
+            )
+        except asyncio.TimeoutError as exc:
+            raise DownloadFailedError("下载超时，请稍后重试。") from exc
+        return await self._direct_download(play, workdir, deadline)
 
     @staticmethod
     def _direct_meta(
@@ -1029,8 +1069,9 @@ class BiliMediaPlugin(Star):
     @filter.command("提取音频")
     @filter.platform_adapter_type(_SUPPORTED_PLATFORMS)
     async def extract_audio(self, event: AstrMessageEvent, bvid: str = ""):
-        async for result in self._handle_media(event, bvid):
-            yield result
+        async with aclosing(self._handle_media(event, bvid)) as results:
+            async for result in results:
+                yield result
 
     # ---------------------------- 主流程 ------------------------------ #
     async def _handle_media(self, event: AstrMessageEvent, bvid: str):
@@ -1051,10 +1092,9 @@ class BiliMediaPlugin(Star):
         remaining = self._cooldown_remaining(event)
         if remaining > 0:
             yield event.plain_result(
-                f"操作太频繁，请 {max(1, int(remaining))} 秒后再试。"
+                f"操作太频繁，请 {math.ceil(remaining)} 秒后再试。"
             )
             return
-        self._mark_cooldown(event)
 
         workdir: Path | None = None
         acquired = False
@@ -1067,11 +1107,22 @@ class BiliMediaPlugin(Star):
                 yield event.plain_result("当前任务较多，请稍后再试。")
                 return
 
+            # 同一用户可能有多条请求同时排队，实际取得名额后再计冷却。
+            remaining = self._cooldown_remaining(event)
+            if remaining > 0:
+                yield event.plain_result(f"操作太频繁，请 {math.ceil(remaining)} 秒后再试。")
+                return
+            self._mark_cooldown(event)
+
             workdir = Path(tempfile.mkdtemp(prefix="astrbot_bili_audio_"))
             self._tmp_dirs.add(workdir)
             ffmpeg = await self._ensure_ffmpeg()
 
             meta = await self.service.probe(target, page_number)
+            if time_range is not None and 0 < meta.duration < time_range.start:
+                raise UsageError(
+                    f"始时间必须小于音频总时长（{_fmt_duration(meta.duration)}）。"
+                )
             source = await self.service.fetch_audio(target, workdir, page_number)
             wav_path = workdir / "audio.wav"
             await convert_to_wav(
@@ -1080,18 +1131,17 @@ class BiliMediaPlugin(Star):
                 ffmpeg,
                 timeout=min(60.0, float(self.settings.timeout_seconds)),
                 processes=self.service.active_processes,
+                time_range=time_range,
             )
-
-            selected_range = time_range
-            if time_range is not None:
-                selected_path = workdir / "selected.wav"
-                start, end = trim_wav(wav_path, selected_path, time_range)
-                wav_path = selected_path
-                selected_range = AudioTimeRange(
-                    start=int(round(start)), end=int(round(end))
-                )
+            shutil.rmtree(workdir / "api", ignore_errors=True)
 
             if self.settings.send_progress:
+                selected_range = None
+                if time_range is not None:
+                    selected_range = AudioTimeRange(
+                        start=time_range.start,
+                        end=time_range.start + max(1, round(_wav_duration(wav_path))),
+                    )
                 yield event.plain_result(
                     self._progress_text(
                         meta,
@@ -1100,51 +1150,47 @@ class BiliMediaPlugin(Star):
                     )
                 )
 
-            if not self.settings.enable_slicing:
-                self._track_file(event, wav_path)
-                mode = await self._send_audio(
-                    event, wav_path, wav_path, meta.title, ffmpeg
-                )
-                if mode == "failed":
-                    yield event.plain_result(
-                        "语音与音频文件都发送失败，请稍后重试。"
-                    )
-                    return
-                success = True
-            else:
-                chunks = slice_wav(
+            paths = [wav_path]
+            chunks = None
+            if self.settings.enable_slicing:
+                chunks = await _run_wav_io(
+                    slice_wav,
                     wav_path,
                     self.settings.audio_chunk_seconds,
                     self.settings.max_audio_chunks,
                     workdir / "chunks",
                 )
-                fallback_used = False
-                for index, chunk in enumerate(chunks.paths):
-                    self._track_file(event, chunk)
-                    mode = await self._send_audio(
-                        event, chunk, wav_path, meta.title, ffmpeg
-                    )
-                    if mode == "failed":
-                        yield event.plain_result(
-                            "语音与音频文件都发送失败，请稍后重试。"
-                        )
-                        return
-                    success = True
-                    if mode == "file":
-                        # 语音发不出去时只降级发一整段，不再继续切段。
-                        fallback_used = True
-                        break
-                    if index + 1 < len(chunks.paths):
-                        await asyncio.sleep(self.settings.audio_send_interval)
-                if chunks.truncated and not fallback_used:
-                    yield event.plain_result(
-                        f"音频共 {_fmt_duration(chunks.duration)}，超过单次 "
-                        f"{len(chunks.paths)} 段限制，仅发送前 {len(chunks.paths)} 段"
-                        f"（每段 {self.settings.audio_chunk_seconds} 秒）。"
-                    )
+                paths = chunks.paths
+
+            for index, path in enumerate(paths):
+                self._track_file(event, path)
+                mode = await self._send_audio(event, path, wav_path, meta.title, ffmpeg)
+                if mode == "failed":
+                    yield event.plain_result("语音与音频文件都发送失败，请稍后重试。")
+                    return
+                success = True
+                if mode == "file":
+                    # 回退文件包含完整选区，只发送一次。
+                    return
+                if index + 1 < len(paths):
+                    await asyncio.sleep(self.settings.audio_send_interval)
+
+            if chunks and chunks.truncated:
+                yield event.plain_result(
+                    f"音频共 {_fmt_duration(chunks.duration)}，超过单次 "
+                    f"{len(paths)} 段限制，仅发送前 {len(paths)} 段"
+                    f"（每段 {self.settings.audio_chunk_seconds} 秒）。"
+                )
 
         except UserVisibleError as exc:
-            logger.warning("B站音频处理失败：%s", redact(str(exc)))
+            cause = exc.__cause__
+            if _bili_api and isinstance(
+                cause, (_bili_api.BiliApiError, _bili_api.BiliDownloadError)
+            ):
+                route = "代理" if self.settings.proxy else "直连"
+                logger.warning("B站音频处理失败（%s）：%s", route, cause)
+            else:
+                logger.warning("B站音频处理失败：%s", redact(str(exc)))
             yield event.plain_result(str(exc))
         except asyncio.CancelledError:
             raise
@@ -1301,10 +1347,7 @@ class BiliMediaPlugin(Star):
         except (AudioConversionError, OSError) as exc:
             logger.warning("m4a 转码失败，改发 WAV：%s", redact(str(exc)))
 
-        wav_name = _audio_filename(title, ".wav")
-        target = wav_path.with_name(wav_name)
-        shutil.copyfile(wav_path, target)
-        return target, wav_name
+        return wav_path, _audio_filename(title, ".wav")
 
     def _track_file(self, event: AstrMessageEvent, path: Path) -> None:
         tracker = getattr(event, "track_temporary_local_file", None)

@@ -54,9 +54,9 @@
     "default": 60
   },
   "proxy": {
-    "description": "下载代理",
+    "description": "B站请求代理",
     "type": "string",
-    "hint": "例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891；留空直连。",
+    "hint": "接口和 CDN 共用，留空直连。例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891。",
     "default": ""
   }
 }
